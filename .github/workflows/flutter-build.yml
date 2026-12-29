@@ -204,6 +204,20 @@ jobs:
           flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
           architecture: x64
 
+      - name: Ensure Flutter bin is on PATH
+        shell: pwsh
+        run: |
+          $flutterBin = Join-Path $env:FLUTTER_ROOT 'bin'
+          $flutterExe = Join-Path $flutterBin 'flutter.bat'
+          if (-not (Test-Path $flutterExe)) {
+            Write-Error "flutter.bat not found: $flutterExe"
+            Get-ChildItem -Path $env:FLUTTER_ROOT -Force -ErrorAction SilentlyContinue | Format-Table -AutoSize
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $flutterBin
+          $env:PATH = "$flutterBin;$env:PATH"
+          Write-Host "Flutter bin added to PATH: $flutterBin"
+
       - name: Force arm64 Dart SDK + engine
         if: ${{ matrix.job.arch == 'aarch64' }}
         run: |
@@ -229,19 +243,50 @@ jobs:
 
       # https://github.com/flutter/flutter/issues/155685
       - name: Replace engine with rustdesk custom flutter engine
+        shell: pwsh
         run: |
-          flutter doctor -v
-          flutter precache --windows
-          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
-          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          $ErrorActionPreference = 'Stop'
+          $flutterBin = Join-Path $env:FLUTTER_ROOT 'bin'
+          $flutterExe = Join-Path $flutterBin 'flutter.bat'
+          if (-not (Test-Path $flutterExe)) {
+            Write-Error "flutter.bat not found: $flutterExe"
+            Get-ChildItem -Path $env:FLUTTER_ROOT -Force -ErrorAction SilentlyContinue | Format-Table -AutoSize
+            exit 1
+          }
+
+          $env:PATH = "$flutterBin;$env:PATH"
+          & $flutterExe doctor -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $flutterExe precache --windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zipPath = Join-Path $env:RUNNER_TEMP 'windows-x64-release.zip'
+          $extractPath = Join-Path $env:RUNNER_TEMP 'windows-x64-release'
+          $engineDest = Join-Path $env:FLUTTER_ROOT 'bin\cache\artifacts\engine\windows-x64-release'
+
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile $zipPath
+          if (Test-Path $extractPath) { Remove-Item $extractPath -Recurse -Force }
+          Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+          New-Item -ItemType Directory -Force -Path $engineDest | Out-Null
+          Copy-Item -Path (Join-Path $extractPath '*') -Destination $engineDest -Recurse -Force
 
       - name: Patch flutter
         shell: bash
         run: |
-          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
-          cd $(dirname $(dirname $(which flutter)))
-          [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          set -euo pipefail
+          flutter_root="${FLUTTER_ROOT:?FLUTTER_ROOT is not set}"
+          patch="$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+          if [[ "${{ env.FLUTTER_VERSION }}" == "3.24.5" ]]; then
+            if git -C "$flutter_root" apply --check "$patch" 2>/dev/null; then
+              git -C "$flutter_root" apply "$patch"
+            elif git -C "$flutter_root" apply --reverse --check "$patch" 2>/dev/null; then
+              echo "Flutter patch already applied."
+            else
+              echo "Flutter patch cannot be applied." >&2
+              exit 1
+            fi
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -1032,4 +1077,3 @@ jobs:
             res/rustdesk-${{ env.VERSION }}*.zst
           repository: ${{ secrets.RELEASE_REPO || '' }}
           token: ${{ secrets.RELEASE_REPO && secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
-
